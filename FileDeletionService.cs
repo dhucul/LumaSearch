@@ -123,8 +123,9 @@ public static class FileDeletionService
         finally { while (stack.Count > 0) stack.Pop().Dispose(); }
     }
 
-    private static bool IsOriginalRemoved(SearchResult item)
+    internal static bool IsOriginalRemoved(SearchResult item)
     {
+        if (item.Identity is null) return IsDefinitelyMissing(item.FullPath);
         try { return SearchResult.Capture(item.FullPath).Identity != item.Identity; }
         catch (FileNotFoundException) { return true; }
         catch (DirectoryNotFoundException) { return true; }

@@ -20,6 +20,7 @@ internal sealed partial class RecoveryStorage
         using var userGuard = RecoverySecurity.OpenDirectory(user, create: false, TestOnly);
         ItemDeletionOutcome result;
         using (var recordGuard = RecoverySecurity.OpenDirectory(directory, create: false, TestOnly))
+        using (var operationLock = OpenOperationLock(directory))
         {
             var entry = ReadRecord(normalized);
             var original = entry.Record.Original;
@@ -46,7 +47,7 @@ internal sealed partial class RecoveryStorage
             if (savedPath is null && CaptureIfPresent(original.FullPath)?.Identity == original.Identity)
             {
                 // Prepared records can still own a temporary integrity label on an unmoved item.
-                Restore(normalized, token);
+                RestoreLocked(entry, token, approved);
                 return new(original, DeletionStatus.AlreadyMissing, "The item is at its original location and was kept.");
             }
 
@@ -104,7 +105,8 @@ internal sealed partial class RecoveryStorage
         return result;
     }
 
-    internal async Task<DeletionOutcome> EmptyBatchAsync(DeletionRequest request, CancellationToken token, Func<DeletionOutcome, Task> progress)
+    internal async Task<DeletionOutcome> EmptyBatchAsync(DeletionRequest request, CancellationToken token, Func<DeletionOutcome, Task> progress,
+        Func<ItemDeletionOutcome, Task>? append = null)
     {
         var records = request.RecoveryRecords ?? throw new ArgumentException("Recovery records are required to empty saved items.");
         var items = request.Items ?? [request.Item];
@@ -118,7 +120,11 @@ internal sealed partial class RecoveryStorage
             try { outcomes.Add(await Task.Run(() => Empty(records[i], items[i], token), CancellationToken.None)); }
             catch (OperationCanceledException) { outcomes.Add(new(items[i], DeletionStatus.Cancelled, "Emptying interrupted; remaining saved data can be inspected in Restore deleted items.")); break; }
             catch (Exception ex) { outcomes.Add(new(items[i], DeletionStatus.Failed, ex.Message)); }
-            try { await progress(new(DeletionStatus.Unknown, "Emptying saved items in progress.", outcomes.ToArray())); }
+            try
+            {
+                if (append is null) await progress(new(DeletionStatus.Unknown, "Emptying saved items in progress.", outcomes.ToArray()));
+                else await append(outcomes[^1]);
+            }
             catch (Exception ex) { error = "Emptying stopped because its progress could not be saved: " + ex.Message; break; }
         }
         return BatchDeletion.Summarize(records.Length, outcomes.ToArray(), DeletionMode.Permanent, error);

@@ -9,6 +9,12 @@ public static class ExecutableManifest
 {
     public static string? GetExecutionLevel(string executable)
     {
+        XNamespace ns = "urn:schemas-microsoft-com:asm.v3";
+        return Read(executable).Descendants(ns + "requestedExecutionLevel").SingleOrDefault()?.Attribute("level")?.Value;
+    }
+
+    internal static XDocument Read(string executable)
+    {
         // Load resources as data only; this never runs application code or triggers elevation.
         IntPtr module = LoadLibraryExW(Path.GetFullPath(executable), IntPtr.Zero, 0x2 | 0x20);
         if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -22,9 +28,7 @@ public static class ExecutableManifest
             byte[] bytes = new byte[checked((int)size)];
             Marshal.Copy(data, bytes, 0, bytes.Length);
             using var stream = new MemoryStream(bytes);
-            var xml = XDocument.Load(stream);
-            XNamespace ns = "urn:schemas-microsoft-com:asm.v3";
-            return xml.Descendants(ns + "requestedExecutionLevel").SingleOrDefault()?.Attribute("level")?.Value;
+            return XDocument.Load(stream);
         }
         finally { FreeLibrary(module); }
     }

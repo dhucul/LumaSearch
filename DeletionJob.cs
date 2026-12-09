@@ -12,6 +12,8 @@ public sealed class DeletionJob : IDisposable
     private readonly Process _worker;
     private readonly Task<string> _response;
     private Task _delivery = Task.CompletedTask;
+    private static readonly JsonSerializerOptions HistoryOptions = new()
+    { RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true };
     public string JournalPath { get; }
     public static string JournalRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LumaSearch", "Operations");
     private DeletionJob(Process worker, string journalPath)
@@ -85,7 +87,7 @@ public sealed class DeletionJob : IDisposable
         {
             try
             {
-                var received = JsonSerializer.Deserialize<DeletionOutcome>(responseText);
+                var received = ValidateOutcome(JsonSerializer.Deserialize<DeletionOutcome>(responseText, HistoryOptions));
                 if (received is not null) return received;
             }
             catch (JsonException) { /* Fall back to the durable checkpoint. */ }
@@ -94,7 +96,7 @@ public sealed class DeletionJob : IDisposable
         if (!File.Exists(result)) return new(DeletionStatus.Unknown,
             "The deletion worker stopped without a confirmed result. Refresh the search before taking another action.");
         DeletionOutcome? outcome;
-        try { outcome = JsonSerializer.Deserialize<DeletionOutcome>(await File.ReadAllTextAsync(result)); }
+        try { outcome = await ReadSavedOutcomeAsync(result); }
         catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         { return new(DeletionStatus.Unknown, "The worker outcome could not be read. Refresh the search before another deletion. " + ex.Message); }
         if (outcome is null || outcome.Status == DeletionStatus.Unknown)
@@ -134,7 +136,16 @@ public sealed class DeletionJob : IDisposable
                 catch (IOException) { cancel.Cancel(); }
                 catch (ObjectDisposedException) { }
             });
-            outcome = await ExecuteRecordedAsync(request, cancel.Token, value => WriteOutcomeAsync(directory, value));
+            async Task AppendRecoveryItem(ItemDeletionOutcome item)
+            {
+                byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(item);
+                using var stream = new FileStream(Path.Combine(directory, "progress.jsonl"), FileMode.Append,
+                    FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough);
+                await stream.WriteAsync(bytes);
+                stream.WriteByte((byte)'\n');
+                stream.Flush(flushToDisk: true);
+            }
+            outcome = await ExecuteRecordedAsync(request, cancel.Token, value => WriteOutcomeAsync(directory, value), AppendRecoveryItem);
         }
         catch (OperationCanceledException)
         { outcome = new(DeletionStatus.Cancelled, "Stopped at a safe boundary. Some items may already have been processed; refresh the search."); }
@@ -151,7 +162,7 @@ public sealed class DeletionJob : IDisposable
     }
 
     public static async Task<DeletionOutcome> ExecuteRecordedAsync(DeletionRequest request, CancellationToken token,
-        Func<DeletionOutcome, Task> write)
+        Func<DeletionOutcome, Task> write, Func<ItemDeletionOutcome, Task>? writeRecoveryItem = null)
     {
         DeletionOutcome lastKnown = new(DeletionStatus.Unknown, "Operation in progress; its outcome is not confirmed.", []);
         DeletionOutcome outcome;
@@ -165,10 +176,10 @@ public sealed class DeletionJob : IDisposable
                 await write(partial);
             }
             outcome = request.EmptyRecovery
-                ? await new RecoveryStorage().EmptyBatchAsync(request, token, Checkpoint)
+                ? await new RecoveryStorage().EmptyBatchAsync(request, token, Checkpoint, writeRecoveryItem)
                 : request.RecoveryRecords is null
                 ? await BatchDeletion.ExecuteAsync(request.Items ?? [request.Item], request.Mode, token, Checkpoint)
-                : await new RecoveryStorage().RestoreBatchAsync(request, token, Checkpoint);
+                : await new RecoveryStorage().RestoreBatchAsync(request, token, Checkpoint, writeRecoveryItem);
         }
         catch (OperationCanceledException) { outcome = new(DeletionStatus.Cancelled, "Stopped before the next operation.", lastKnown.Items); }
         catch (Exception ex) { outcome = new(DeletionStatus.Failed, ex.Message, lastKnown.Items); }
@@ -188,27 +199,88 @@ public sealed class DeletionJob : IDisposable
     private static async Task WriteOutcomeAsync(string directory, DeletionOutcome outcome)
     {
         string temporary = Path.Combine(directory, "result.pending");
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(outcome));
+        using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None,
+            4096, FileOptions.WriteThrough | FileOptions.Asynchronous))
+        {
+            await JsonSerializer.SerializeAsync(stream, outcome);
+            stream.Flush(flushToDisk: true);
+        }
         File.Move(temporary, Path.Combine(directory, "result.json"), true);
+        if (outcome.Status != DeletionStatus.Unknown)
+        {
+            try { File.Delete(Path.Combine(directory, "progress.jsonl")); }
+            catch (IOException) { } catch (UnauthorizedAccessException) { } // Terminal snapshot is authoritative.
+        }
+    }
+
+    private static DeletionOutcome ValidateOutcome(DeletionOutcome? value)
+    {
+        if (value is null || !Enum.IsDefined(value.Status) || string.IsNullOrWhiteSpace(value.Message))
+            throw new JsonException("Invalid operation status or message.");
+        if (value.Items is { } items)
+            foreach (var item in items) ValidateItem(item);
+        if (value.Counts is { } c)
+        {
+            long total = (long)c.Completed + c.Missing + c.Failed + c.Cancelled + c.NotAttempted + c.Pending;
+            if (c.Completed < 0 || c.Missing < 0 || c.Failed < 0 || c.Cancelled < 0 || c.NotAttempted < 0 ||
+                c.Pending < 0 || total > int.MaxValue || total < (value.Items?.Length ?? 0))
+                throw new JsonException("Invalid operation counts.");
+        }
+        return value;
+    }
+
+    private static ItemDeletionOutcome ValidateItem(ItemDeletionOutcome? item)
+    {
+        static bool ValidPath(string? path) => !string.IsNullOrWhiteSpace(path) && path.IndexOf('\0') < 0 && Path.IsPathFullyQualified(path);
+        if (item?.Item is null || !ValidPath(item.Item.FullPath) || !Enum.IsDefined(item.Status) ||
+            item.RecoveryCleanup is { } cleanup && (!ValidPath(cleanup.RecordPath) ||
+            cleanup.MetadataPath is not null && !ValidPath(cleanup.MetadataPath)))
+            throw new JsonException("Invalid operation item.");
+        return item;
+    }
+
+    private static async Task<DeletionOutcome> ReadSavedOutcomeAsync(string path, CancellationToken token = default)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        var value = ValidateOutcome(await JsonSerializer.DeserializeAsync<DeletionOutcome>(stream, HistoryOptions, token));
+        if (value.Status != DeletionStatus.Unknown || value.Items is { Length: > 0 }) return value;
+        string logPath = Path.Combine(Path.GetDirectoryName(path)!, "progress.jsonl");
+        var items = new List<ItemDeletionOutcome>();
+        try
+        {
+            using var log = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(log);
+            while (await reader.ReadLineAsync(token) is string line)
+            {
+                try { items.Add(ValidateItem(JsonSerializer.Deserialize<ItemDeletionOutcome>(line, HistoryOptions))); }
+                catch (JsonException) { break; } // An interrupted last append leaves only the complete prefix known.
+            }
+        }
+        catch (FileNotFoundException) { }
+        return items.Count == 0 ? value : value with { Items = items.ToArray() };
     }
 
     public static Task<string?> GetPreviousOutcomeAsync() => GetPreviousOutcomeAsync(JournalRoot);
 
-    public static async Task<string?> GetPreviousOutcomeAsync(string journalRoot)
+    public static Task<string?> GetPreviousOutcomeAsync(string journalRoot) => GetPreviousOutcomeAsync(journalRoot, default);
+
+    internal static async Task<string?> GetPreviousOutcomeAsync(string journalRoot, CancellationToken token)
     {
         if (!Directory.Exists(journalRoot)) return null;
-        var directories = Directory.EnumerateDirectories(journalRoot).OrderByDescending(Directory.GetCreationTimeUtc).ToArray();
-        var unresolved = new List<string>();
+        var directories = Directory.EnumerateDirectories(journalRoot);
+        DateTime latestTime = DateTime.MinValue;
+        int unresolvedCount = 0;
+        var unresolved = new List<(DateTime Created, string Message)>();
         string? latest = null;
         foreach (string directory in directories)
         {
+            token.ThrowIfCancellationRequested();
             DeletionOutcome outcome;
             try
             {
                 string result = Path.Combine(directory, "result.json");
                 outcome = File.Exists(result)
-                    ? JsonSerializer.Deserialize<DeletionOutcome>(await File.ReadAllTextAsync(result))
-                        ?? new(DeletionStatus.Unknown, "The saved outcome is empty.")
+                    ? await ReadSavedOutcomeAsync(result, token)
                     : directory.EndsWith(".preparing", StringComparison.Ordinal)
                         ? new(DeletionStatus.NotStarted, "Preparation did not finish; no deletion started.")
                         : new(DeletionStatus.Unknown, "No confirmed outcome was saved.");
@@ -218,28 +290,34 @@ public sealed class DeletionJob : IDisposable
             if (outcome.Items is { Length: > 0 } pendingItems && pendingItems.Any(item => item.Status == DeletionStatus.Pending))
             {
                 var checkedItems = pendingItems.Select(RecheckPending).ToArray();
-                outcome = BatchDeletion.Summarize(outcome.Counts?.Total ?? checkedItems.Length, checkedItems, DeletionMode.Permanent);
+                outcome = outcome.Status == DeletionStatus.Pending
+                    ? BatchDeletion.Summarize(outcome.Counts?.Total ?? checkedItems.Length, checkedItems, DeletionMode.Permanent)
+                    : outcome with { Items = checkedItems }; // Only a terminal pending summary can become complete.
                 if (checkedItems.Any(item => item.Status == DeletionStatus.Pending && item.RecoveryCleanup is not null))
                     outcome = outcome with { Message = outcome.Message + " Saved-item cleanup is unfinished. Use Empty saved items… to finish it." };
             }
-            latest ??= outcome.Message;
+            DateTime created = Directory.GetCreationTimeUtc(directory);
+            if (created >= latestTime) { latestTime = created; latest = outcome.Message; }
             if (outcome.Status is DeletionStatus.Unknown or DeletionStatus.Pending ||
                 outcome.Items?.Any(item => item.Status is DeletionStatus.Unknown or DeletionStatus.Pending) == true)
             {
                 string target = outcome.Items?.FirstOrDefault()?.Item.FullPath ?? "Operation " + Path.GetFileName(directory);
-                unresolved.Add(target + ": " + outcome.Message);
+                unresolvedCount++;
+                unresolved.Add((created, target + ": " + outcome.Message));
+                unresolved.Sort((a, b) => b.Created.CompareTo(a.Created));
+                if (unresolved.Count > 10) unresolved.RemoveAt(10);
             }
         }
         if (unresolved.Count > 0)
-            return $"{unresolved.Count:N0} previous deletion operations need confirmation. Refresh their locations before deleting again.\n"
-                + string.Join("\n", unresolved.Take(10))
-                + (unresolved.Count > 10 ? $"\n{unresolved.Count - 10:N0} more operations remain recorded in history." : "");
+            return $"{unresolvedCount:N0} previous deletion operations need confirmation. Refresh their locations before deleting again.\n"
+                + string.Join("\n", unresolved.Select(entry => entry.Message))
+                + (unresolvedCount > 10 ? $"\n{unresolvedCount - 10:N0} more operations remain recorded in history." : "");
         return latest is null ? null : "Previous deletion: " + latest;
     }
 
     private static ItemDeletionOutcome RecheckPending(ItemDeletionOutcome item)
     {
-        if (item.Status != DeletionStatus.Pending || !FileDeletionService.IsDefinitelyMissing(item.Item.FullPath)) return item;
+        if (item.Status != DeletionStatus.Pending || !FileDeletionService.IsOriginalRemoved(item.Item)) return item;
         if (item.RecoveryCleanup is { } cleanup &&
             (!FileDeletionService.IsDefinitelyMissing(cleanup.RecordPath) ||
              (cleanup.MetadataPath is not null && !FileDeletionService.IsDefinitelyMissing(cleanup.MetadataPath))))

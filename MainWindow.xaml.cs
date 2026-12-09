@@ -50,7 +50,8 @@ public partial class MainWindow : Window
     {
         long version = _operationId;
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        Task<string?> previous = ReadOnlyWork.RunAsync(DeletionJob.GetPreviousOutcomeAsync, cancel.Token);
+        var token = cancel.Token;
+        Task<string?> previous = ReadOnlyWork.RunAsync(() => DeletionJob.GetPreviousOutcomeAsync(DeletionJob.JournalRoot, token), token);
         try
         {
             string? message = await previous.WaitAsync(cancel.Token);
@@ -160,7 +161,7 @@ public partial class MainWindow : Window
                 await Dispatcher.Yield(DispatcherPriority.Background);
             }
             await worker.WaitAsync(cancellation.Token);
-            if (statistics.LimitReached) outcome = $"Stopped at {options.MaxResults:N0} results — incomplete; narrow the search";
+            if (statistics.LimitReached) outcome = $"Stopped at the {options.MaxResults:N0}-result limit. Narrow the search to check for more matches";
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { outcome = "Cancelled — partial results"; }
         catch (Exception ex)
@@ -332,7 +333,7 @@ public partial class MainWindow : Window
         if (_state != OperationState.Idle) return;
         var (id, cancel) = BeginOperation(OperationState.LoadingRecovery);
         StatusTextBlock.Text = "Loading recoverable items…";
-        var listing = ReadOnlyWork.RunAsync(() => new RecoveryStorage().List(), cancel.Token);
+        var listing = ReadOnlyWork.RunAsync(() => new RecoveryStorage().List(cancel.Token), cancel.Token);
         try
         {
             var entries = await listing.WaitAsync(cancel.Token);
@@ -375,7 +376,7 @@ public partial class MainWindow : Window
         if (_state != OperationState.Idle) return;
         var (id, cancel) = BeginOperation(OperationState.LoadingRecovery);
         StatusTextBlock.Text = "Loading saved items…";
-        var listing = ReadOnlyWork.RunAsync(() => new RecoveryStorage().List(), cancel.Token);
+        var listing = ReadOnlyWork.RunAsync(() => new RecoveryStorage().List(cancel.Token), cancel.Token);
         try
         {
             var entries = await listing.WaitAsync(cancel.Token);

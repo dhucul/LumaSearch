@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.IO;
+using System.Security.AccessControl;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 
@@ -8,8 +9,8 @@ namespace LumaSearch;
 // Append values: recovery states are persisted numerically in existing records.
 public enum RecoveryState { Prepared, Staged, Recycled, Restored, Unavailable, Emptying }
 public sealed record RecoveryRecord(SearchResult Original, string StagedPath, string SecurityDescriptor,
-    RecoveryState State, DateTime CreatedUtc, string? RecycledPath = null, string? Detail = null,
-    SearchResult? EmptyingMetadata = null);
+    RecoveryState State, DateTime CreatedUtc = default, string? RecycledPath = null, string? Detail = null,
+    SearchResult? EmptyingMetadata = null, SearchResult? RestoreMetadata = null);
 public sealed record RecoveryEntry(string RecordPath, RecoveryRecord Record)
 {
     public string Name => Record.Original.Name;
@@ -86,6 +87,7 @@ internal sealed partial class RecoveryStorage
             folders.Add(RecoverySecurity.OpenDirectory(user, create: true, TestOnly));
             string directory = Path.Combine(user, Guid.NewGuid().ToString("N"));
             folders.Add(RecoverySecurity.OpenDirectory(directory, create: true, TestOnly));
+            folders.Add(OpenOperationLock(directory));
             string payload = Path.Combine(directory, "item");
             folders.Add(RecoverySecurity.OpenDirectory(payload, create: true, TestOnly));
             entry = new(Path.Combine(directory, "record.json"), new(original, Path.Combine(payload, original.Name),
@@ -120,13 +122,14 @@ internal sealed partial class RecoveryStorage
         }
     }
 
-    internal RecoveryEntry[] List()
+    internal RecoveryEntry[] List(CancellationToken token = default)
     {
         var entries = new List<RecoveryEntry>();
         IEnumerable<string> roots = _testRoot is not null ? [_testRoot] : DriveInfo.GetDrives()
             .Where(drive => drive.DriveType is DriveType.Fixed or DriveType.Removable).Select(drive => Path.Combine(drive.RootDirectory.FullName, FolderName));
         foreach (string root in roots)
         {
+            token.ThrowIfCancellationRequested();
             if (!Directory.Exists(root)) continue;
             using var rootGuard = RecoverySecurity.OpenDirectory(root, create: false, TestOnly);
             string user = Path.Combine(root, RecoverySecurity.UserSid);
@@ -134,6 +137,7 @@ internal sealed partial class RecoveryStorage
             using var userGuard = RecoverySecurity.OpenDirectory(user, create: false, TestOnly);
             foreach (string directory in Directory.EnumerateDirectories(user))
             {
+                token.ThrowIfCancellationRequested();
                 if (!Guid.TryParseExact(Path.GetFileName(directory), "N", out _)) continue;
                 string path = Path.Combine(directory, "record.json");
                 try
@@ -143,7 +147,7 @@ internal sealed partial class RecoveryStorage
                     var entry = ReadRecord(path);
                     if (entry.Record.State != RecoveryState.Restored) entries.Add(entry);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or Win32Exception)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or Win32Exception or ArgumentException)
                 {
                     entries.Add(new(path, new(new("Unreadable recovery record", directory, true), "", "", RecoveryState.Unavailable, DateTime.MinValue, Detail: ex.Message)));
                 }
@@ -152,7 +156,7 @@ internal sealed partial class RecoveryStorage
         return entries.OrderByDescending(entry => entry.Record.CreatedUtc).ToArray();
     }
 
-    internal ItemDeletionOutcome Restore(string recordPath, CancellationToken token)
+    internal ItemDeletionOutcome Restore(string recordPath, CancellationToken token, SearchResult? approved = null)
     {
         token.ThrowIfCancellationRequested();
         string normalized = Path.GetFullPath(recordPath);
@@ -166,15 +170,51 @@ internal sealed partial class RecoveryStorage
         using var storageGuard = RecoverySecurity.OpenDirectory(storage, create: false, TestOnly);
         using var userGuard = RecoverySecurity.OpenDirectory(user, create: false, TestOnly);
         using var recordGuard = RecoverySecurity.OpenDirectory(directory, create: false, TestOnly);
+        using var operationLock = OpenOperationLock(directory);
         var entry = ReadRecord(normalized);
+        return RestoreLocked(entry, token, approved);
+    }
+
+    private static SafeFileHandle OpenOperationLock(string directory) =>
+        File.OpenHandle(Path.Combine(directory, "operation.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None, FileOptions.DeleteOnClose);
+
+    private static ItemDeletionOutcome RestoreLocked(RecoveryEntry entry, CancellationToken token, SearchResult? approved)
+    {
+        string directory = Path.GetDirectoryName(entry.RecordPath)!;
         var original = entry.Record.Original;
+        if (approved is not null)
+        {
+            FileIdentityService.EnsureSame(approved, original);
+            if (approved.FullPath != original.FullPath || approved.Name != original.Name)
+                throw new IOException("The selected recovery record changed. Reload saved items.");
+        }
         if (entry.Record.State == RecoveryState.Restored) return new(original, DeletionStatus.Restored, "Already restored: " + original.Name);
         string expectedStage = Path.Combine(directory, "item", original.Name);
         if (!entry.Record.StagedPath.Equals(expectedStage, StringComparison.Ordinal) || original.Identity is null)
             throw new IOException("The recovery record is invalid.");
-        string? sourcePath = FindOriginal(entry);
+        byte[] descriptor = DecodeDescriptor(entry.Record.SecurityDescriptor);
+        string? sourcePath = FindOriginal(entry, token);
         if (sourcePath is null) throw new IOException("The recorded item could not be found. The Recycle Bin may have been emptied or the item moved manually.");
         using var source = PinnedPath.Open(original with { FullPath = sourcePath }, securityAccess: true);
+        string bin = Path.Combine(Path.GetPathRoot(original.FullPath)!, "$Recycle.Bin", RecoverySecurity.UserSid);
+        var metadata = entry.Record.RestoreMetadata ?? entry.Record.EmptyingMetadata;
+        if (metadata is not null && (entry.Record.RecycledPath is not string recycled || !IsBinPayload(recycled, bin) ||
+            metadata.FullPath != MetadataPath(recycled) || metadata.IsDirectory || metadata.IsLink || metadata.Identity is null))
+            throw new IOException("Invalid recorded Recycle Bin metadata.");
+        if (sourcePath != original.FullPath && IsBinPayload(sourcePath, bin))
+        {
+            if (metadata is not null && metadata.FullPath != MetadataPath(sourcePath))
+                throw new IOException("The metadata belongs to another Recycle Bin entry.");
+            metadata ??= CaptureIfPresent(MetadataPath(sourcePath));
+            if (metadata is { IsDirectory: true } or { IsLink: true })
+                throw new IOException("The Recycle Bin metadata is not a regular file.");
+            if (metadata is not null && entry.Record.RestoreMetadata is null)
+            {
+                entry = entry with { Record = entry.Record with { RecycledPath = sourcePath, RestoreMetadata = metadata } };
+                WriteRecord(entry); // Keep the verified identity for retry even after the payload moves.
+            }
+        }
         if (!sourcePath.Equals(original.FullPath, StringComparison.Ordinal))
         {
             string parent = Path.GetDirectoryName(original.FullPath)!;
@@ -185,7 +225,13 @@ internal sealed partial class RecoveryStorage
             RecoverySecurity.Rename(source.Handle, destination.Handle, original.Name);
         }
         // Restore permissions only after the object is back at the verified destination.
-        RecoverySecurity.RestoreLabel(source.Handle, Convert.FromBase64String(entry.Record.SecurityDescriptor));
+        RecoverySecurity.RestoreLabel(source.Handle, descriptor);
+        if (metadata is not null && CaptureIfPresent(metadata.FullPath) is not null)
+        {
+            using var metadataPin = PinnedPath.Open(metadata);
+            if (FileDeletionService.DeletePinned(metadataPin, token).Status != DeletionStatus.PermanentlyDeleted)
+                throw new IOException("The original is back in place. Retry restoration to finish Recycle Bin metadata cleanup.");
+        }
         WriteRecord(entry with { Record = entry.Record with { State = RecoveryState.Restored } });
         return new(original, DeletionStatus.Restored, "Restored to: " + original.FullPath,
             Warning: entry.MayBeIncomplete
@@ -193,7 +239,8 @@ internal sealed partial class RecoveryStorage
                 : null);
     }
 
-    internal async Task<DeletionOutcome> RestoreBatchAsync(DeletionRequest request, CancellationToken token, Func<DeletionOutcome, Task> progress)
+    internal async Task<DeletionOutcome> RestoreBatchAsync(DeletionRequest request, CancellationToken token, Func<DeletionOutcome, Task> progress,
+        Func<ItemDeletionOutcome, Task>? append = null)
     {
         var records = request.RecoveryRecords ?? throw new ArgumentException("Recovery records are required.");
         var items = request.Items ?? [request.Item];
@@ -203,16 +250,20 @@ internal sealed partial class RecoveryStorage
         for (int i = 0; i < records.Length; i++)
         {
             if (token.IsCancellationRequested) break;
-            try { outcomes.Add(await Task.Run(() => Restore(records[i], token), CancellationToken.None)); }
+            try { outcomes.Add(await Task.Run(() => Restore(records[i], token, items[i]), CancellationToken.None)); }
             catch (OperationCanceledException) { outcomes.Add(new(items[i], DeletionStatus.Cancelled, "Restoration interrupted; inspect the recovery record.")); break; }
             catch (Exception ex) { outcomes.Add(new(items[i], DeletionStatus.Failed, ex.Message)); }
-            try { await progress(new(DeletionStatus.Unknown, "Restoration in progress.", outcomes.ToArray())); }
+            try
+            {
+                if (append is null) await progress(new(DeletionStatus.Unknown, "Restoration in progress.", outcomes.ToArray()));
+                else await append(outcomes[^1]);
+            }
             catch (Exception ex) { error = "Restoration stopped because its progress could not be saved: " + ex.Message; break; }
         }
         return BatchDeletion.Summarize(records.Length, outcomes.ToArray(), DeletionMode.RecycleBin, error, restoring: true);
     }
 
-    private static string? FindOriginal(RecoveryEntry entry)
+    private static string? FindOriginal(RecoveryEntry entry, CancellationToken token)
     {
         var candidates = new List<string> { entry.Record.StagedPath };
         if (entry.Record.RecycledPath is not null) candidates.Add(entry.Record.RecycledPath);
@@ -221,6 +272,7 @@ internal sealed partial class RecoveryStorage
         candidates.Add(entry.Record.Original.FullPath);
         foreach (string path in candidates.Distinct(StringComparer.Ordinal))
         {
+            token.ThrowIfCancellationRequested();
             try
             {
                 if (SearchResult.Capture(path).Identity == entry.Record.Original.Identity) return path;
@@ -231,14 +283,48 @@ internal sealed partial class RecoveryStorage
         if (Directory.Exists(bin))
             foreach (string path in Directory.EnumerateFileSystemEntries(bin, "$R*"))
             {
+                token.ThrowIfCancellationRequested();
                 try { if (SearchResult.Capture(path).Identity == entry.Record.Original.Identity) return path; }
                 catch (Exception ex) when (FileSearchService.IsFileSystemException(ex)) { }
             }
         return null;
     }
 
-    internal static RecoveryEntry ReadRecord(string path) => new(path,
-        JsonSerializer.Deserialize<RecoveryRecord>(File.ReadAllText(path)) ?? throw new IOException("The recovery record is empty."));
+    private static readonly JsonSerializerOptions RecordOptions = new()
+    { RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true };
+
+    internal static RecoveryEntry ReadRecord(string path)
+    {
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (file.Length > 2 * 1024 * 1024) throw new IOException("The recovery record exceeds its size limit.");
+        var record = JsonSerializer.Deserialize<RecoveryRecord>(file, RecordOptions)
+            ?? throw new IOException("The recovery record is empty.");
+        var item = record.Original;
+        string folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        if (item.Identity is null || !Path.IsPathFullyQualified(item.FullPath) ||
+            string.IsNullOrEmpty(item.Name) || item.Name != Path.GetFileName(item.FullPath) ||
+            item.Name is "." or ".." || item.Name.IndexOfAny(['\\', '/', ':', '\0']) >= 0 ||
+            record.StagedPath != Path.Combine(folder, "item", item.Name) || !Enum.IsDefined(record.State))
+            throw new IOException("The recovery record contains invalid item information.");
+        if (record.RecycledPath is string recycled && !IsBinPayload(recycled,
+            Path.Combine(Path.GetPathRoot(item.FullPath)!, "$Recycle.Bin", RecoverySecurity.UserSid)))
+            throw new IOException("Invalid saved Recycle Bin location.");
+        return new(path, record);
+    }
+
+    private static byte[] DecodeDescriptor(string encoded)
+    {
+        try
+        {
+            var descriptor = new RawSecurityDescriptor(Convert.FromBase64String(encoded), 0);
+            // Marshal only a descriptor rebuilt from the parsed managed object.
+            byte[] normalized = new byte[descriptor.BinaryLength];
+            descriptor.GetBinaryForm(normalized, 0);
+            return normalized;
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException or IndexOutOfRangeException or OverflowException)
+        { throw new IOException("Invalid saved security descriptor.", ex); }
+    }
 
     internal static void WriteRecord(RecoveryEntry entry)
     {

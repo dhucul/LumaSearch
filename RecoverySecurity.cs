@@ -10,9 +10,14 @@ namespace LumaSearch;
 
 internal static class RecoverySecurity
 {
-    internal static string UserSid => WindowsIdentity.GetCurrent().User!.Value;
-    internal static bool IsAdministrator => new WindowsPrincipal(WindowsIdentity.GetCurrent())
-        .IsInRole(WindowsBuiltInRole.Administrator);
+    internal static string UserSid
+    {
+        get { using var identity = WindowsIdentity.GetCurrent(); return identity.User!.Value; }
+    }
+    internal static bool IsAdministrator
+    {
+        get { using var identity = WindowsIdentity.GetCurrent(); return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator); }
+    }
     private const uint SecurityParts = 1 | 4 | 16; // owner, DACL, mandatory integrity label
 
     internal static byte[] Capture(SafeFileHandle handle)

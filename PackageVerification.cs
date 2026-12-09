@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
+using System.Xml.Linq;
 
 namespace LumaSearch;
 
@@ -11,7 +12,13 @@ public static class PackageVerification
     {
         directory = Path.GetFullPath(directory);
         var assembly = Assembly.LoadFile(Path.Combine(directory, "LumaSearch.dll"));
-        if (ExecutableManifest.GetExecutionLevel(Path.Combine(directory, "LumaSearch.exe")) != "requireAdministrator")
+        var manifest = ExecutableManifest.Read(Path.Combine(directory, "LumaSearch.exe"));
+        XNamespace assemblyNamespace = "urn:schemas-microsoft-com:asm.v1";
+        XNamespace securityNamespace = "urn:schemas-microsoft-com:asm.v3";
+        string? version = (string?)manifest.Root?.Element(assemblyNamespace + "assemblyIdentity")?.Attribute("version");
+        if (version != assembly.GetName().Version?.ToString())
+            throw new InvalidOperationException("Manifest and assembly versions differ.");
+        if ((string?)manifest.Descendants(securityNamespace + "requestedExecutionLevel").SingleOrDefault()?.Attribute("level") != "requireAdministrator")
             throw new InvalidOperationException("The application must request administrator privileges.");
         if (assembly.GetCustomAttribute<AssemblyConfigurationAttribute>()?.Configuration != "Release" ||
             assembly.GetCustomAttribute<DebuggableAttribute>()?.IsJITOptimizerDisabled == true)

@@ -11,21 +11,53 @@ public static class FileSearchService
 {
     public static Regex CreateNameMatcher(string name, NameMatchMode mode = NameMatchMode.Wildcard, bool matchCase = false)
     {
+        ArgumentNullException.ThrowIfNull(name);
         if (name.Length > 1024)
             throw new ArgumentException("The name pattern must be 1,024 characters or fewer.");
-        string escaped = Regex.Escape(name);
+        var literal = new StringBuilder();
+        var segments = new List<string>();
+        foreach (Rune rune in name.EnumerateRunes())
+        {
+            if (mode == NameMatchMode.Wildcard && rune.Value == '*')
+            {
+                segments.Add(literal.ToString());
+                literal.Clear();
+            }
+            else if (mode == NameMatchMode.Wildcard && rune.Value == '?')
+                literal.Append(@"(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\uD800-\uDFFF])");
+            else if (!matchCase && !rune.IsBmp && Rune.ToUpperInvariant(rune) != Rune.ToLowerInvariant(rune))
+                literal.Append($"(?:{Rune.ToUpperInvariant(rune)}|{Rune.ToLowerInvariant(rune)})");
+            else
+                literal.Append(Regex.Escape(rune.ToString()));
+        }
+        string escaped = literal.ToString();
+        segments.Add(escaped);
         string expression = mode switch
         {
             NameMatchMode.Contains => ".*" + escaped + ".*",
             NameMatchMode.Exact => escaped,
-            NameMatchMode.Wildcard => escaped.Replace(@"\*", ".*").Replace(@"\?", "."),
+            NameMatchMode.Wildcard => string.Join(".*", segments),
             _ => throw new ArgumentOutOfRangeException(nameof(mode))
         };
         // A blank field intentionally lists every name in all three modes.
         if (name.Length == 0) expression = ".*";
         var flags = RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.NonBacktracking;
         if (!matchCase) flags |= RegexOptions.IgnoreCase;
-        return new Regex(@"\A" + expression + @"\z", flags, TimeSpan.FromSeconds(2));
+        try { return new Regex(@"\A" + expression + @"\z", flags, TimeSpan.FromSeconds(2)); }
+        catch (NotSupportedException)
+        {
+            // Large scalar-aware patterns can exceed the symbolic automaton's state budget.
+            // Each interior segment has a fixed number of scalars: its earliest match leaves
+            // every possible suffix available. Commit to it before scanning for the next.
+            if (segments.Count > 1)
+            {
+                var bounded = new StringBuilder(segments[0]);
+                foreach (string segment in segments.Skip(1).Take(segments.Count - 2))
+                    if (segment.Length > 0) bounded.Append("(?>.*?").Append(segment).Append(')');
+                expression = bounded.Append(".*").Append(segments[^1]).ToString();
+            }
+            return new Regex(@"\A" + expression + @"\z", flags & ~RegexOptions.NonBacktracking, TimeSpan.FromSeconds(2));
+        }
     }
 
     public static Task ScanAsync(SearchOptions options, ChannelWriter<SearchResult> writer,
@@ -34,9 +66,13 @@ public static class FileSearchService
     internal static async Task ScanAsync(SearchOptions options, ChannelWriter<SearchResult> writer,
         ScanStatistics statistics, CancellationToken cancellationToken, Action<SearchResult>? contentOpened)
     {
+        ArgumentNullException.ThrowIfNull(writer);
         var enumerators = new Stack<DirectoryCursor>();
+        Exception? failure = null;
         try
         {
+            ArgumentNullException.ThrowIfNull(options);
+            ArgumentNullException.ThrowIfNull(statistics);
             var matcher = CreateNameMatcher(options.NamePattern, options.MatchMode, options.MatchCase);
             if (options.MaxResults is < 1 or > 100_000) throw new ArgumentException("Result limit must be between 1 and 100,000.");
             cancellationToken.ThrowIfCancellationRequested();
@@ -122,10 +158,11 @@ public static class FileSearchService
                 }
             }
         }
+        catch (Exception ex) { failure = ex; throw; }
         finally
         {
             while (enumerators.Count > 0) enumerators.Pop().Dispose();
-            writer.TryComplete();
+            writer.TryComplete(failure);
         }
     }
 
@@ -173,7 +210,7 @@ public static class FileSearchService
     // allocating an entire file or an unbounded line. A newline resets the match state.
     private sealed class LineTextMatcher
     {
-        private readonly char[] _pattern;
+        private readonly Rune[] _pattern;
         private readonly int[] _prefix;
         private readonly bool _matchCase;
 
@@ -182,7 +219,7 @@ public static class FileSearchService
             if (target.Contains('\r') || target.Contains('\n'))
                 throw new ArgumentException("Search text must fit on a single line.");
             _matchCase = matchCase;
-            _pattern = target.Select(Normalize).ToArray();
+            _pattern = target.EnumerateRunes().Select(Normalize).ToArray();
             _prefix = new int[_pattern.Length];
             for (int i = 1, j = 0; i < _pattern.Length; i++)
             {
@@ -192,7 +229,22 @@ public static class FileSearchService
             }
         }
 
-        private char Normalize(char value) => _matchCase ? value : char.ToUpperInvariant(value);
+        private Rune Normalize(Rune value) => _matchCase ? value : Rune.ToUpperInvariant(value);
+
+        private static async Task<StreamReader> OpenTextAsync(FileStream stream, CancellationToken token)
+        {
+            byte[] prefix = new byte[4];
+            int size = await stream.ReadAtLeastAsync(prefix, 4, false, token).ConfigureAwait(false);
+            Encoding encoding = new UTF8Encoding(false, true);
+            int skip = 0;
+            if (size >= 4 && prefix is [0xff, 0xfe, 0, 0]) { encoding = new UTF32Encoding(false, false, true); skip = 4; }
+            else if (size >= 4 && prefix is [0, 0, 0xfe, 0xff]) { encoding = new UTF32Encoding(true, false, true); skip = 4; }
+            else if (size >= 3 && prefix is [0xef, 0xbb, 0xbf, _]) skip = 3;
+            else if (size >= 2 && prefix is [0xff, 0xfe, _, _]) { encoding = new UnicodeEncoding(false, false, true); skip = 2; }
+            else if (size >= 2 && prefix is [0xfe, 0xff, _, _]) { encoding = new UnicodeEncoding(true, false, true); skip = 2; }
+            stream.Position = skip;
+            return new StreamReader(stream, encoding, detectEncodingFromByteOrderMarks: false, bufferSize: 16 * 1024);
+        }
 
         public async Task<SearchResult?> MatchAsync(string path, CancellationToken cancellationToken, Action<SearchResult>? contentOpened)
         {
@@ -201,23 +253,29 @@ public static class FileSearchService
             if (result.IsDirectory || result.IsLink) throw new IOException("The file changed or became a link during the search.");
             contentOpened?.Invoke(result);
             using var stream = new FileStream(handle, FileAccess.Read, 16 * 1024, isAsync: true);
-            using var reader = new StreamReader(stream, new UTF8Encoding(false, true),
-                detectEncodingFromByteOrderMarks: true, bufferSize: 16 * 1024);
+            using var reader = await OpenTextAsync(stream, cancellationToken).ConfigureAwait(false);
             char[] buffer = new char[8192];
             int matched = 0;
+            char? pendingHigh = null;
+            bool found = false;
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 int count = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
-                if (count == 0) return null;
+                if (count == 0) return found ? result : null;
+                if (found) continue; // Validate the rest of the byte stream before publishing a match.
                 for (int i = 0; i < count; i++)
                 {
-                    char value = buffer[i];
-                    if (value is '\r' or '\n') { matched = 0; continue; }
+                    char unit = buffer[i];
+                    Rune value;
+                    if (pendingHigh is char high) { value = new Rune(high, unit); pendingHigh = null; }
+                    else if (char.IsHighSurrogate(unit)) { pendingHigh = unit; continue; }
+                    else if (unit is '\r' or '\n') { matched = 0; continue; }
+                    else value = new Rune(unit);
                     value = Normalize(value);
                     while (matched > 0 && value != _pattern[matched]) matched = _prefix[matched - 1];
                     if (value == _pattern[matched]) matched++;
-                    if (matched == _pattern.Length) return result;
+                    if (matched == _pattern.Length) { found = true; break; }
                 }
             }
         }

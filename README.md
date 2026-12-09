@@ -13,7 +13,7 @@ LumaSearch is a Windows desktop app for finding files and folders by name and se
 
 ## Install
 
-Run the [LumaSearch 1.5.7 installer](Installer/LumaSearch-Setup-1.5.7-win-x64.exe) and follow the setup prompts.
+Run the [LumaSearch 1.5.8 installer](Installer/LumaSearch-Setup-1.5.8-win-x64.exe) and follow the setup prompts.
 
 The installer includes the .NET runtime and a Windows x64 application. Installing and launching LumaSearch request administrator permission. Setup can also create a desktop shortcut.
 
